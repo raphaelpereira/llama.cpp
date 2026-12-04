@@ -109,6 +109,8 @@ struct llama_context {
 
     float * get_embeddings_layer_inp(uint32_t lid);
 
+    ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
 
@@ -136,6 +138,10 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_dev(bool value);
+
+    // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+    bool supports_embd_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
     void set_draft_vocab(bool value);
@@ -289,6 +295,11 @@ private:
     // from backend into host-side embd_layer_inp buffers
     bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
 
+    // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
+    void layer_inp_dev_alloc();
+
+    ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
+
     //
     // graph
     //
@@ -303,8 +314,16 @@ public:
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
     // reserve a graph with a dummy ubatch of the specified size
+    // the input of a reserve graph, see n_block_tokens
+    enum reserve_input {
+        RESERVE_INPUT_AUTO,     // tokens, the target features of a DFlash draft for batches larger than a block decode
+        RESERVE_INPUT_FEATURES, // the target features: rows of the target's feature buffer if the graph can read it
+        RESERVE_INPUT_HOST,     // the target features as host copies (the batches of another context, --concurrent-prefill)
+    };
+
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
+        reserve_input input = RESERVE_INPUT_AUTO);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -453,11 +472,18 @@ private:
     // phase-aware workspace: a batch of up to this many tokens reserves only for its size
     uint32_t ws_decode_tokens = 0;
 
+    // DFlash drafts: token batches are the block decodes of up to this many tokens, the other batches inject target
+    // features; the reserve takes the larger of the two graphs instead of the logits of n_ubatch tokens (0 = off)
+    uint32_t n_block_tokens = 0;
+
+    // causal_attn of the last reserve: it decides whether a graph with the dense mask is a fallback (--compact-attn-mask)
+    bool ws_causal = true;
+
     // calls in a row whose plan is smaller than the reservation, it shrinks after ws_shrink_after of them
     uint32_t       ws_shrink_votes = 0;
     const uint32_t ws_shrink_after = 64;
 
-    // phase-aware workspace: an MTP context computes in the buffers of lane 0 of its target. The two must be used
+    // phase-aware workspace: a draft context (MTP, DFlash) computes in the buffers of lane 0 of its target. The two must be used
     // one after the other: each waits until the other has finished with the buffers (ws_in_flight)
     llama_context * ws_owner     = nullptr; // the context whose buffers this one uses
     llama_context * ws_borrower  = nullptr; // the context that uses the buffers of this one
@@ -584,6 +610,20 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
+    ggml_context_ptr        ctx_layer_inp_dev;
+    ggml_backend_buffer_ptr buf_layer_inp_dev;
+    ggml_tensor *           layer_inp_dev = nullptr;
+    ggml_backend_dev_t      layer_inp_dev_dev = nullptr;
+    ggml_backend_t          layer_inp_backend = nullptr;
+
+    // ordering with the reader context (no host sync):
+    //   written - recorded by this context after the batch, waited on by the reader
+    //   read    - recorded by the reader after it consumed the rows, waited on by this context
+    ggml_backend_event_ptr ev_layer_inp_written;
+    ggml_backend_event_ptr ev_layer_inp_read;
+    bool ev_layer_inp_read_recorded = false;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

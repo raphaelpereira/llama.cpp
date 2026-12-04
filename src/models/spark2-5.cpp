@@ -50,10 +50,10 @@ void llama_model_spark2_5::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_spark2_5::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
-llama_model_spark2_5::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -64,28 +64,26 @@ llama_model_spark2_5::graph::graph(const llama_model & model, const llm_graph_pa
     auto * inp_attn = build_attn_inp_kv_iswa();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // a DFlash draft reads the output of the last layer too (target layer n_layer): keep all rows until it is taken
+    const bool extract_final_inp = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
+
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL;
+
         ggml_tensor * inpSA = inpL;
         ggml_tensor * cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         const int64_t n_head_i = hparams.n_head(il);
         const int64_t n_head_kv_i = hparams.n_head_kv(il);
-        const int64_t n_rot_i = hparams.n_rot(il);
-        const float freq_base_i = model.get_rope_freq_base(cparams, il);
-        const float freq_scale_i = model.get_rope_freq_scale(cparams, il);
 
         ggml_tensor * attn_inp = cur;
         auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur, n_embd_head, n_head_i, n_head_kv_i, il);
 
-        Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
-                n_rot_i, rope_type, n_ctx_orig, freq_base_i, freq_scale_i,
-                ext_factor, attn_factor, beta_fast, beta_slow);
-        Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr,
-                n_rot_i, rope_type, n_ctx_orig, freq_base_i, freq_scale_i,
-                ext_factor, attn_factor, beta_fast, beta_slow);
+        Qcur = build_rope(Qcur, inp_pos, il);
+        Kcur = build_rope(Kcur, inp_pos, il);
         cb(Qcur, "Qcur_rope", il);
         cb(Kcur, "Kcur_rope", il);
 
@@ -108,7 +106,7 @@ llama_model_spark2_5::graph::graph(const llama_model & model, const llm_graph_pa
         cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
         cb(cur, "attn_out_proj", il);
 
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer - 1 && inp_out_ids && !extract_final_inp) {
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -132,6 +130,11 @@ llama_model_spark2_5::graph::graph(const llama_model & model, const llm_graph_pa
         cb(cur, "l_out", il);
 
         inpL = cur;
+    }
+
+    res->t_layer_inp[n_layer] = inpL;
+    if (extract_final_inp && inp_out_ids) {
+        inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
     }
 
     ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);

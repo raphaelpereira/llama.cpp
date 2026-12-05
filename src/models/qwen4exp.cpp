@@ -1232,11 +1232,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
-            model.layers[il].ffn_up,   NULL,
-            model.layers[il].ffn_gate, NULL,
-            model.layers[il].ffn_down, NULL,
+            model.layers[il].ffn_up,   NULL, NULL,
+            model.layers[il].ffn_gate, NULL, NULL,
+            model.layers[il].ffn_down, NULL, NULL,
             NULL,
-            LLM_FFN_SILU, LLM_FFN_PAR, il);
+            LLM_FFN_SILU, LLM_FFN_PAR, il); // fork: build_ffn still takes the per-weight scale tensors (pre-#32669)
         cb(cur, "ffn_out", il);
         return cur;
     }
